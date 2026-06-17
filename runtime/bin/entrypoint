@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${HOME:=/home/agent}"
+: "${PATCHRIGHT_CLI_CACHE_DIR:=/var/tmp/patchright-cli-cache}"
+: "${XDG_CACHE_HOME:=${PATCHRIGHT_CLI_CACHE_DIR}/xdg/cache}"
+: "${XDG_CONFIG_HOME:=${PATCHRIGHT_CLI_CACHE_DIR}/xdg/config}"
+: "${XDG_DATA_HOME:=${PATCHRIGHT_CLI_CACHE_DIR}/xdg/data}"
+: "${XDG_STATE_HOME:=${PATCHRIGHT_CLI_CACHE_DIR}/xdg/state}"
+: "${XDG_RUNTIME_DIR:=/run/patchright-cli/xdg-runtime}"
+: "${CHROME_CONFIG_HOME:=${XDG_CONFIG_HOME}}"
+: "${PLAYWRIGHT_BROWSERS_PATH:=/opt/patchright-cli/.playwright}"
+: "${PLAYWRIGHT_DAEMON_SESSION_DIR:=${PATCHRIGHT_CLI_CACHE_DIR}/ms-playwright/daemon}"
+: "${NPM_CONFIG_CACHE:=${PATCHRIGHT_CLI_CACHE_DIR}/npm}"
+: "${PLAYWRIGHT_MCP_BROWSER:=chrome}"
+: "${PLAYWRIGHT_MCP_EXECUTABLE_PATH:=/opt/google/chrome/chrome}"
+: "${PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD:=1}"
+: "${PATCHRIGHT_CLI_CPU_LIMIT:=4}"
+: "${DO_NOT_TRACK:=1}"
+: "${NO_UPDATE_NOTIFIER:=1}"
+: "${DISABLE_TELEMETRY:=1}"
+: "${NPM_CONFIG_AUDIT:=false}"
+: "${NPM_CONFIG_FUND:=false}"
+: "${NPM_CONFIG_UPDATE_NOTIFIER:=false}"
+: "${NPM_CONFIG_PROGRESS:=false}"
+
+export HOME PATCHRIGHT_CLI_CACHE_DIR
+export XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_RUNTIME_DIR CHROME_CONFIG_HOME
+export PLAYWRIGHT_BROWSERS_PATH PLAYWRIGHT_DAEMON_SESSION_DIR
+export PLAYWRIGHT_MCP_BROWSER PLAYWRIGHT_MCP_EXECUTABLE_PATH PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD
+export PATCHRIGHT_CLI_CPU_LIMIT
+export DO_NOT_TRACK NO_UPDATE_NOTIFIER DISABLE_TELEMETRY
+export NPM_CONFIG_CACHE NPM_CONFIG_AUDIT NPM_CONFIG_FUND NPM_CONFIG_UPDATE_NOTIFIER NPM_CONFIG_PROGRESS
+export NODE_PATH="/usr/local/lib/node_modules:/usr/local/lib/node_modules/patchright/node_modules${NODE_PATH:+:${NODE_PATH}}"
+export PATH="/usr/local/bin:${PATH}"
+
+mkdir -p \
+  "${PATCHRIGHT_CLI_CACHE_DIR}" \
+  "${XDG_CACHE_HOME}" \
+  "${XDG_CONFIG_HOME}" \
+  "${XDG_DATA_HOME}" \
+  "${XDG_STATE_HOME}" \
+  "${XDG_RUNTIME_DIR}" \
+  "${PLAYWRIGHT_DAEMON_SESSION_DIR}" \
+  "${NPM_CONFIG_CACHE}" \
+  /run/patchright-cli
+chmod 0700 "${XDG_RUNTIME_DIR}" || true
+
+: "${XVFB_DISPLAY:=99}"
+: "${XVFB_SIZE:=1920x1080x24}"
+export DISPLAY=":${XVFB_DISPLAY}.0"
+
+xvfb-runner start
+status=0
+"$@" || status=$?
+xvfb-runner stop || true
+exit "${status}"

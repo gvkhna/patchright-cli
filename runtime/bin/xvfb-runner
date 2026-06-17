@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${XVFB_DISPLAY:=99}"
+: "${XVFB_SCREEN:=0}"
+: "${XVFB_SIZE:=1920x1080x24}"
+: "${XVFB_DPI:=96}"
+: "${XVFB_PIDFILE:=/run/patchright-cli/xvfb.pid}"
+: "${XVFB_LOGFILE:=/run/patchright-cli/xvfb.log}"
+
+_display_name=":${XVFB_DISPLAY}.${XVFB_SCREEN}"
+
+setup_error() {
+  local message="$1"
+  local hint="$2"
+  {
+    printf 'error: %s\n' "${message}"
+    printf 'hint: %s\n' "${hint}"
+  }
+  exit 1
+}
+
+is_running() {
+  if [[ -f "${XVFB_PIDFILE}" ]]; then
+    local pid
+    pid=$(cat "${XVFB_PIDFILE}" 2>/dev/null || true)
+    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+start() {
+  if ! command -v Xvfb >/dev/null 2>&1; then
+    setup_error \
+      "Xvfb is not available on PATH" \
+      "this is a patchright-cli runtime image setup issue; report the command and PATH instead of installing display tooling locally"
+  fi
+
+  local pid_dir
+  pid_dir=$(dirname "${XVFB_PIDFILE}")
+  if ! mkdir -p "${pid_dir}" 2>/dev/null || [[ ! -w "${pid_dir}" ]]; then
+    setup_error \
+      "xvfb runtime directory is not writable: ${pid_dir}" \
+      "this is a patchright-cli runtime setup issue; report the command, directory, and permissions instead of changing local ownership manually"
+  fi
+
+  if is_running; then
+    echo "xvfb: already running (pid $(cat "${XVFB_PIDFILE}"))" >&2
+    export DISPLAY="${_display_name}"
+    return 0
+  fi
+
+  rm -f "${XVFB_PIDFILE}" "/tmp/.X${XVFB_DISPLAY}-lock" "/tmp/.X11-unix/X${XVFB_DISPLAY}"
+
+  Xvfb "${_display_name}" \
+    -screen "${XVFB_SCREEN}" "${XVFB_SIZE}" \
+    -dpi "${XVFB_DPI}" \
+    -ac \
+    -nolisten tcp &
+  echo $! > "${XVFB_PIDFILE}"
+
+  local timeout=10
+  while (( timeout > 0 )); do
+    if is_running && [[ -S "/tmp/.X11-unix/X${XVFB_DISPLAY}" ]]; then
+      echo "xvfb: started on ${_display_name} (pid $(cat "${XVFB_PIDFILE}"))" >&2
+      export DISPLAY="${_display_name}"
+      return 0
+    fi
+    sleep 0.5
+    ((timeout--))
+  done
+
+  setup_error \
+    "xvfb failed to start on ${_display_name}" \
+    "this is a patchright-cli runtime display setup issue; report the command, display, and runtime context instead of changing display tooling locally"
+}
+
+stop() {
+  if ! is_running; then
+    echo "xvfb: not running" >&2
+    rm -f "${XVFB_PIDFILE}" "/tmp/.X${XVFB_DISPLAY}-lock"
+    return 0
+  fi
+
+  local pid
+  pid=$(cat "${XVFB_PIDFILE}" 2>/dev/null || true)
+  echo "xvfb: stopping (pid ${pid})" >&2
+  kill "${pid}" 2>/dev/null || true
+
+  local timeout=10
+  while (( timeout > 0 )); do
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      break
+    fi
+    sleep 0.5
+    ((timeout--))
+  done
+
+  if kill -0 "${pid}" 2>/dev/null; then
+    echo "xvfb: force-killing (pid ${pid})" >&2
+    kill -9 "${pid}" 2>/dev/null || true
+  fi
+
+  rm -f "${XVFB_PIDFILE}" "/tmp/.X${XVFB_DISPLAY}-lock"
+  echo "xvfb: stopped" >&2
+}
+
+case "${1:-start}" in
+  start)    start;;
+  stop)     stop;;
+  status)
+    if is_running; then
+      echo "xvfb: running on ${_display_name} (pid $(cat "${XVFB_PIDFILE}"))"
+    else
+      echo "xvfb: not running"
+      exit 1
+    fi
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|status}"
+    exit 1
+    ;;
+esac

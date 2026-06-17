@@ -1,0 +1,16 @@
+[settings]
+unix_default_inline_shell_args = "bash -euo pipefail -c"
+
+[tasks."build:image"]
+description = "Build the patchright-cli container image."
+run = "podman build -f Containerfile -t \"${PATCHRIGHT_CLI_IMAGE:-localhost/patchright-cli:dev}\" ."
+
+[tasks."test:container"]
+description = "Run browser, CLI, Chrome, Xvfb, and CDP smoke checks in the built image."
+depends = ["build:image"]
+run = "./scripts/smoke-container.sh"
+
+[tasks.test]
+description = "Run the container smoke test."
+depends = ["test:container"]
+run = "true"

@@ -1,0 +1,6 @@
+.git
+.gitignore
+.containerignore
+.dockerignore
+tmp
+*.log

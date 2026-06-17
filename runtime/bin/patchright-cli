@@ -1,0 +1,510 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+json_mode=false
+for arg in "$@"; do
+  if [[ "${arg}" == "--json" ]]; then
+    json_mode=true
+  fi
+done
+
+setup_error() {
+  local message="$1"
+  local hint="$2"
+  local target=/dev/stdout
+  if [[ "${json_mode}" == "true" ]]; then
+    target=/dev/stderr
+  fi
+  {
+    printf 'error: %s\n' "${message}"
+    printf 'hint: %s\n' "${hint}"
+  } >"${target}"
+  exit 1
+}
+
+if [[ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]]; then
+  export PLAYWRIGHT_BROWSERS_PATH=/opt/patchright-cli/.playwright
+fi
+
+# This runtime ships and validates system Google Chrome as the browser runtime. Agent
+# prompts and upstream Playwright examples can accidentally request Chromium,
+# which Patchright maps to Chrome-for-Testing and then reports as missing. Keep
+# the wrapper contract Chrome-only instead of allowing agent-side installs.
+export PLAYWRIGHT_MCP_BROWSER=chrome
+export PLAYWRIGHT_MCP_EXECUTABLE_PATH=/opt/google/chrome/chrome
+
+filtered_args=()
+command_name=""
+skip_next=false
+for arg in "$@"; do
+  if [[ "${skip_next}" == "true" ]]; then
+    skip_next=false
+    continue
+  fi
+
+  case "${arg}" in
+    --browser)
+      skip_next=true
+      continue
+      ;;
+    --browser=*)
+      continue
+      ;;
+  esac
+
+  if [[ -z "${command_name}" && "${arg}" != -* ]]; then
+    command_name="${arg}"
+  fi
+  filtered_args+=("${arg}")
+done
+
+case "${command_name}" in
+  install | install-browser)
+    setup_error \
+      "browser installation commands are disabled in this patchright-cli runtime" \
+      "Google Chrome is already installed at /opt/google/chrome/chrome; use patchright-cli open without install commands or browser-selection flags"
+    ;;
+esac
+
+if ! command -v node >/dev/null 2>&1; then
+  setup_error \
+    "node is not available on PATH" \
+    "this is a patchright-cli runtime setup issue; report the command and PATH instead of installing or reconfiguring Node locally"
+fi
+
+if [[ ! -f /usr/local/lib/patchright-cli/index.js ]]; then
+  setup_error \
+    "patchright-cli runtime bundle is missing: /usr/local/lib/patchright-cli/index.js" \
+    "this is a patchright-cli runtime image setup issue; report the missing bundle instead of installing alternate browser tooling"
+fi
+
+resolve_browser_session_name() {
+  local session_name="${PLAYWRIGHT_CLI_SESSION:-default}"
+  local i=0
+  while (( i < ${#filtered_args[@]} )); do
+    local arg="${filtered_args[$i]}"
+    case "${arg}" in
+      -s=*)
+        session_name="${arg#-s=}"
+        ;;
+      --session=*)
+        session_name="${arg#--session=}"
+        ;;
+      -s | --session)
+        if (( i + 1 < ${#filtered_args[@]} )); then
+          session_name="${filtered_args[$((i + 1))]}"
+          ((i++))
+        fi
+        ;;
+    esac
+    ((i++))
+  done
+  printf '%s\n' "${session_name}"
+}
+
+should_emit_browser_resource_warning() {
+  if [[ "${json_mode}" == "true" ]]; then
+    return 1
+  fi
+
+  for arg in "${filtered_args[@]}"; do
+    case "${arg}" in
+      --help | -h | --version | -v)
+        return 1
+        ;;
+    esac
+  done
+
+  case "${command_name}" in
+    "" | list | close | close-all | kill-all | delete-data | install | install-browser | config-print | show)
+      return 1
+      ;;
+  esac
+
+  return 0
+}
+
+emit_browser_resource_warning() {
+  local session_name="$1"
+  local cli_name="$2"
+
+  node - "${session_name}" "${cli_name}" <<'NODE'
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+
+const sessionNameArg = process.argv[2] || "default";
+const cliName = process.argv[3] || "patchright-cli";
+
+const TAB_WARN_THRESHOLD = 4;
+const TAB_STRONG_THRESHOLD = 6;
+const CPU_WARN_FRACTION = 0.50;
+const CPU_STRONG_FRACTION = 0.75;
+const MIN_CPU_INTERVAL_MS = 500;
+const MAX_TAB_METRIC_TARGETS = 10;
+const BUSY_TAB_WITH_CPU_CORES = 0.15;
+const BUSY_TAB_STANDALONE_CORES = 0.90;
+const CDP_TIMEOUT_MS = 900;
+
+main().catch(() => {});
+
+async function main() {
+  if (typeof WebSocket === "undefined" || typeof fetch === "undefined")
+    return;
+
+  const registryPath = "/usr/local/lib/patchright-cli/tools/cli-client/registry.js";
+  let registryModule;
+  try {
+    registryModule = require(registryPath);
+  } catch {
+    return;
+  }
+
+  const { Registry, createClientInfo, resolveSessionName } = registryModule;
+  const clientInfo = createClientInfo();
+  const registry = await Registry.load();
+  const sessionName = resolveSessionName(sessionNameArg);
+  const entry = registry.entry(clientInfo, sessionName);
+  if (!entry)
+    return;
+
+  const cdpPort = Number(entry.config?.browser?.launchOptions?.cdpPort);
+  if (!Number.isFinite(cdpPort) || cdpPort <= 0)
+    return;
+
+  const version = await fetchJson(`http://127.0.0.1:${cdpPort}/json/version`);
+  const wsUrl = version?.webSocketDebuggerUrl;
+  if (!wsUrl)
+    return;
+
+  const cdp = await CdpConnection.open(wsUrl);
+  try {
+    const targetsResult = await cdp.send("Target.getTargets").catch(() => undefined);
+    const pageTargets = (targetsResult?.targetInfos || []).filter(isBrowserTabTarget);
+
+    const [processInfo, tabMetrics] = await Promise.all([
+      cdp.send("SystemInfo.getProcessInfo").catch(() => undefined),
+      collectTabMetrics(cdp, pageTargets).catch(() => []),
+    ]);
+
+    const now = Date.now();
+    const statePath = resourceStatePath(clientInfo.workspaceDirHash, sessionName);
+    const previousState = readJson(statePath);
+    const currentState = {
+      pid: entry.config?.pid,
+      timestampMs: now,
+      processes: processCpuMap(processInfo?.processInfo || []),
+      tabs: Object.fromEntries(tabMetrics.map((tab) => [tab.targetId, tab.taskDuration])),
+    };
+
+    const cpuCores = estimateCpuCores(previousState, currentState);
+    const cpuLevel = cpuWarningLevel(cpuCores);
+    const busyTab = findBusyTab(previousState, tabMetrics, now);
+
+    writeJson(statePath, currentState);
+
+    const warnings = buildWarnings(pageTargets.length, cpuLevel, busyTab);
+    if (!warnings.length)
+      return;
+
+    console.log("");
+    console.log("### Browser resource warning");
+    for (const warning of warnings)
+      console.log(`- ${warning}`);
+  } finally {
+    cdp.close();
+  }
+}
+
+async function fetchJson(url) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), CDP_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok)
+      return undefined;
+    return await response.json();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function isBrowserTabTarget(target) {
+  if (!target || (target.type !== "page" && target.type !== "tab"))
+    return false;
+  const url = target.url || "";
+  return !url.startsWith("devtools://");
+}
+
+async function collectTabMetrics(cdp, pageTargets) {
+  const tabs = [];
+  for (const target of pageTargets.slice(0, MAX_TAB_METRIC_TARGETS)) {
+    let sessionId;
+    try {
+      const attachResult = await cdp.send("Target.attachToTarget", {
+        targetId: target.targetId,
+        flatten: true,
+      });
+      sessionId = attachResult?.sessionId;
+      if (!sessionId)
+        continue;
+
+      await cdp.send("Performance.enable", {}, sessionId).catch(() => {});
+      const metricsResult = await cdp.send("Performance.getMetrics", {}, sessionId);
+      const taskDuration = metricValue(metricsResult?.metrics || [], "TaskDuration");
+      if (Number.isFinite(taskDuration)) {
+        tabs.push({
+          targetId: target.targetId,
+          label: targetLabel(target),
+          taskDuration,
+        });
+      }
+    } catch {
+    } finally {
+      if (sessionId)
+        cdp.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+    }
+  }
+  return tabs;
+}
+
+function metricValue(metrics, name) {
+  const metric = metrics.find((entry) => entry.name === name);
+  return Number(metric?.value);
+}
+
+function processCpuMap(processes) {
+  const result = {};
+  for (const processInfo of processes) {
+    const id = `${processInfo.type || "unknown"}:${processInfo.id}`;
+    const cpuTime = Number(processInfo.cpuTime);
+    if (Number.isFinite(cpuTime))
+      result[id] = cpuTime;
+  }
+  return result;
+}
+
+function estimateCpuCores(previousState, currentState) {
+  if (!previousState || previousState.pid !== currentState.pid)
+    return undefined;
+  const elapsedMs = currentState.timestampMs - Number(previousState.timestampMs || 0);
+  if (!Number.isFinite(elapsedMs) || elapsedMs < MIN_CPU_INTERVAL_MS)
+    return undefined;
+
+  let cpuSeconds = 0;
+  for (const [id, currentCpuTime] of Object.entries(currentState.processes || {})) {
+    const previousCpuTime = Number(previousState.processes?.[id]);
+    if (!Number.isFinite(previousCpuTime))
+      continue;
+    const delta = currentCpuTime - previousCpuTime;
+    if (delta > 0)
+      cpuSeconds += delta;
+  }
+
+  if (cpuSeconds <= 0)
+    return 0;
+  return cpuSeconds / (elapsedMs / 1000);
+}
+
+function cpuWarningLevel(cpuCores) {
+  if (!Number.isFinite(cpuCores))
+    return undefined;
+  const cpuLimit = Number(process.env.PATCHRIGHT_CLI_CPU_LIMIT || 4) || 4;
+  if (cpuCores >= cpuLimit * CPU_STRONG_FRACTION)
+    return "strong";
+  if (cpuCores >= cpuLimit * CPU_WARN_FRACTION)
+    return "warning";
+  return undefined;
+}
+
+function findBusyTab(previousState, tabMetrics, now) {
+  if (!previousState || !previousState.tabs)
+    return undefined;
+  const elapsedMs = now - Number(previousState.timestampMs || 0);
+  if (!Number.isFinite(elapsedMs) || elapsedMs < MIN_CPU_INTERVAL_MS)
+    return undefined;
+
+  let best;
+  for (const tab of tabMetrics) {
+    const previousTaskDuration = Number(previousState.tabs[tab.targetId]);
+    if (!Number.isFinite(previousTaskDuration))
+      continue;
+    const delta = tab.taskDuration - previousTaskDuration;
+    if (delta <= 0)
+      continue;
+    const cores = delta / (elapsedMs / 1000);
+    if (!best || cores > best.cores)
+      best = { ...tab, cores };
+  }
+
+  if (!best)
+    return undefined;
+  return best;
+}
+
+function buildWarnings(tabCount, cpuLevel, busyTab) {
+  const warnings = [];
+  if (tabCount >= TAB_STRONG_THRESHOLD) {
+    warnings.push(`Strong warning: ${tabCount} browser tabs are open. Close unused tabs before continuing with \`${cliName} tab-close <index>\`.`);
+  } else if (tabCount >= TAB_WARN_THRESHOLD) {
+    warnings.push(`Warning: ${tabCount} browser tabs are open. Close tabs you are not using with \`${cliName} tab-close <index>\`.`);
+  }
+
+  const shouldNameBusyTab = busyTab && (
+    (cpuLevel && busyTab.cores >= BUSY_TAB_WITH_CPU_CORES) ||
+    busyTab.cores >= BUSY_TAB_STANDALONE_CORES
+  );
+
+  if (cpuLevel === "strong") {
+    warnings.push(`Strong warning: very high browser CPU usage. Run \`${cliName} tab-list\` and close busy or unused tabs.`);
+  } else if (cpuLevel === "warning") {
+    warnings.push(`Warning: high browser CPU usage. Run \`${cliName} tab-list\` and close busy or unused tabs.`);
+  } else if (shouldNameBusyTab) {
+    warnings.push(`Warning: busy browser tab: "${busyTab.label}". Finish that work or close the tab when done.`);
+  }
+
+  if (cpuLevel && shouldNameBusyTab)
+    warnings.push(`Likely busy tab: "${busyTab.label}". Finish that work or close the tab when done.`);
+
+  return warnings.slice(0, 4);
+}
+
+function targetLabel(target) {
+  const rawTitle = cleanLabel(target.title);
+  if (rawTitle && rawTitle !== "about:blank")
+    return truncate(rawTitle, 90);
+
+  const rawUrl = target.url || "";
+  try {
+    const url = new URL(rawUrl);
+    const pathText = url.pathname && url.pathname !== "/" ? url.pathname : "";
+    return truncate(`${url.host}${pathText}`, 90) || "about:blank";
+  } catch {
+    return truncate(cleanLabel(rawUrl) || "about:blank", 90);
+  }
+}
+
+function cleanLabel(value) {
+  return String(value || "").replace(/[`"\n\r]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function truncate(value, maxLength) {
+  if (value.length <= maxLength)
+    return value;
+  return value.slice(0, maxLength - 1).trimEnd() + "...";
+}
+
+function resourceStatePath(workspaceDirHash, sessionName) {
+  const stateRoot = process.env.XDG_RUNTIME_DIR || os.tmpdir();
+  const safeSession = sessionName.replace(/[^A-Za-z0-9_.-]/g, "_") || "default";
+  return path.join(stateRoot, "patchright-cli-resource-warning", workspaceDirHash, `${safeSession}.json`);
+}
+
+function readJson(fileName) {
+  try {
+    return JSON.parse(fs.readFileSync(fileName, "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+function writeJson(fileName, value) {
+  try {
+    fs.mkdirSync(path.dirname(fileName), { recursive: true });
+    fs.writeFileSync(fileName, JSON.stringify(value), "utf8");
+  } catch {
+  }
+}
+
+class CdpConnection {
+  constructor(ws) {
+    this.ws = ws;
+    this.nextId = 1;
+    this.callbacks = new Map();
+    this.ws.addEventListener("message", (event) => this.onMessage(event.data));
+    this.ws.addEventListener("close", () => this.rejectAll());
+    this.ws.addEventListener("error", () => this.rejectAll());
+  }
+
+  static async open(wsUrl) {
+    const ws = new WebSocket(wsUrl);
+    await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error("CDP connect timeout")), CDP_TIMEOUT_MS);
+      ws.addEventListener("open", () => {
+        clearTimeout(timeout);
+        resolve();
+      }, { once: true });
+      ws.addEventListener("error", () => {
+        clearTimeout(timeout);
+        reject(new Error("CDP connect failed"));
+      }, { once: true });
+    });
+    return new CdpConnection(ws);
+  }
+
+  send(method, params = {}, sessionId) {
+    if (this.ws.readyState !== WebSocket.OPEN)
+      return Promise.reject(new Error("CDP socket is closed"));
+
+    const id = this.nextId++;
+    const message = { id, method, params };
+    if (sessionId)
+      message.sessionId = sessionId;
+
+    const promise = new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        this.callbacks.delete(id);
+        reject(new Error(`CDP command timed out: ${method}`));
+      }, CDP_TIMEOUT_MS);
+      this.callbacks.set(id, { resolve, reject, timeout });
+    });
+    this.ws.send(JSON.stringify(message));
+    return promise;
+  }
+
+  onMessage(data) {
+    let message;
+    try {
+      message = JSON.parse(String(data));
+    } catch {
+      return;
+    }
+    if (!message.id || !this.callbacks.has(message.id))
+      return;
+    const callback = this.callbacks.get(message.id);
+    this.callbacks.delete(message.id);
+    clearTimeout(callback.timeout);
+    if (message.error)
+      callback.reject(new Error(message.error.message || "CDP command failed"));
+    else
+      callback.resolve(message.result || {});
+  }
+
+  rejectAll() {
+    for (const callback of this.callbacks.values()) {
+      clearTimeout(callback.timeout);
+      callback.reject(new Error("CDP socket closed"));
+    }
+    this.callbacks.clear();
+  }
+
+  close() {
+    try {
+      this.ws.close();
+    } catch {
+    }
+  }
+}
+NODE
+}
+
+set +e
+node /usr/local/lib/patchright-cli/index.js "${filtered_args[@]}"
+status=$?
+set -e
+
+if should_emit_browser_resource_warning; then
+  emit_browser_resource_warning "$(resolve_browser_session_name)" "${PATCHRIGHT_BROWSER_CLI_NAME:-patchright-cli}" || true
+fi
+
+exit "${status}"
